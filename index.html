@@ -556,20 +556,20 @@ tr:hover td{background:#f3f0ec;}
 <!-- ══════════════════════════════════════════════════════ TAB: CATALOGUE -->
 <div class="tab-panel" id="tab-catalogue">
 
-  <div class="sec">Ercol Catalogue Growth <span>Live snapshots from Feedonomics product feed</span></div>
+  <div class="sec">Ercol Catalogue Growth <span>Live from the Feedonomics product feed in BigQuery</span></div>
 
   <div class="prod-hero">
     <div class="prod-stat">
       <div class="ps-lbl">Current Products</div>
       <div class="ps-val" id="prod-count">—</div>
-      <div class="ps-sub" id="prod-sub">Run refresh_data.bat to snapshot</div>
+      <div class="ps-sub" id="prod-sub">Loading live feed…</div>
       <hr class="ps-div">
       <div class="ps-lbl">Variants</div>
       <div class="ps-val" id="var-count">—</div>
       <div class="ps-sub" id="var-sub">Total variants in feed</div>
     </div>
     <div class="chart-card">
-      <div class="chart-hdr"><div><div class="chart-ttl">Products &amp; Variants Over Time</div><div class="chart-note">Weekly snapshots · run refresh_data.bat to add today's count</div></div></div>
+      <div class="chart-hdr"><div><div class="chart-ttl">Products &amp; Variants Over Time</div><div class="chart-note">Earlier snapshots, then today's live count from the feed</div></div></div>
       <div class="chart-wrap" style="height:260px"><canvas id="productChart"></canvas></div>
     </div>
   </div>
@@ -578,11 +578,11 @@ tr:hover td{background:#f3f0ec;}
 
   <div class="ins-grid">
     <div class="ins ig"><div class="ins-icon">📦</div><div class="ins-ttl">Product Expansion Impact</div><div class="ins-txt">Since 25 March 2026, <strong>+50 new products (200 variants)</strong> have been added to the site. The post-expansion period shows a <strong>10× improvement in purchases</strong> vs the onsite-only phase, directly attributable to having more transactable products on Ercol pages.</div></div>
-    <div class="ins ig"><div class="ins-icon">📈</div><div class="ins-ttl">Growth Rate</div><div class="ins-txt" id="ins-growth-rate">Run refresh_data.bat weekly to track the growth rate. Once you have multiple snapshots this will show week-on-week and month-on-month product count changes.</div></div>
-    <div class="ins ib"><div class="ins-icon">⚙️</div><div class="ins-ttl">How to Update</div><div class="ins-txt">Double-click <strong>refresh_data.bat</strong> in your local repo folder. It downloads the Feedonomics feed, counts Ercol products and variants, and pushes the snapshot to GitHub. The chart updates on the next page load. Run it <strong>weekly</strong> to build a meaningful trend.</div></div>
+    <div class="ins ig"><div class="ins-icon">📈</div><div class="ins-ttl">Growth Rate</div><div class="ins-txt" id="ins-growth-rate">Calculated from the first recorded snapshot to today's live feed count.</div></div>
+    <div class="ins ib"><div class="ins-icon">⚙️</div><div class="ins-ttl">How It Updates</div><div class="ins-txt">The latest point comes straight from <strong>google_ads_raw.magento_feed</strong>, which Feedonomics refreshes daily, so every page load shows today's count. No manual step is needed. Earlier points are the saved snapshots from before the live feed.</div></div>
   </div>
 
-  <div class="sec">Snapshot History <span>All recorded product count snapshots</span></div>
+  <div class="sec">Snapshot History <span>Saved snapshots plus today's live feed count</span></div>
   <div class="tbl-wrap">
     <table>
       <thead><tr>
@@ -988,9 +988,44 @@ const SC_SQL = {
     HAVING impressions >= 3
     ORDER BY impressions DESC LIMIT 30`,
 };
+// ══════════════════════════════════════════════════ LIVE PRODUCT FEED
+// google_ads_raw.magento_feed is replaced by each daily Feedonomics delivery (europe-west2).
+// Products = distinct item_group_id (falls back to id); variants = rows.
+// Old JSON snapshots are kept as the history before live data; today's live count is added at the end.
+const FEED_TABLE = `\`${BQ_PROJECT}.google_ads_raw.magento_feed\``;
+const FEED_LIVE_FLAG = `LOWER(CAST(live_on_website AS STRING)) IN ('true','1','yes','y')`;
+const FEED_PRODUCT_KEY = `COALESCE(NULLIF(CAST(item_group_id AS STRING),''), CAST(id AS STRING))`;
+const FEED_SQL = `
+  SELECT
+    COUNT(DISTINCT ${FEED_PRODUCT_KEY}) AS feed_products,
+    COUNT(*) AS feed_variants,
+    COUNT(DISTINCT IF(${FEED_LIVE_FLAG}, ${FEED_PRODUCT_KEY}, NULL)) AS live_products,
+    COUNTIF(${FEED_LIVE_FLAG}) AS live_variants
+  FROM ${FEED_TABLE}
+  WHERE LOWER(brand) = 'ercol'`;
 async function loadSnapshots(){
   try{ const r=await fetch('data/ercol_product_history.json'); const d=await r.json(); return d.snapshots||[]; }
   catch{ return []; }
+}
+async function loadLiveFeed(token){
+  const rows=await bq(FEED_SQL,token,'europe-west2');
+  const r=rows[0]||{};
+  const feedP=+r.feed_products||0, feedV=+r.feed_variants||0;
+  const liveP=+r.live_products||0, liveV=+r.live_variants||0;
+  // Use the live-on-website counts when the flag is populated, otherwise fall back to everything in the feed
+  const useLive=liveV>0;
+  return {
+    date:new Date().toISOString().slice(0,10),
+    products:useLive?liveP:feedP,
+    variants:useLive?liveV:feedV,
+    feedProducts:feedP, feedVariants:feedV,
+    basis:useLive?'live on website':'in feed',
+    live:true,
+  };
+}
+function withLiveSnapshot(snapshots, live){
+  const hist=snapshots.filter(s=>s.date!==live.date);
+  return [...hist, live];
 }
 
 // ══════════════════════════════════════════════════ STATIC BRAND DATA
@@ -1411,24 +1446,26 @@ function renderCatalogue(snapshots){
     document.getElementById('prod-count').textContent=latest.products||'—';
     document.getElementById('var-count').textContent=latest.variants||'—';
     const growth=first&&latest!==first?` (+${latest.products-first.products} since ${first.date})`:'';
-    document.getElementById('prod-sub').innerHTML=`<strong>As at ${latest.date}</strong>${growth}`;
+    document.getElementById('prod-sub').innerHTML=`<strong>${latest.live?'Live feed, ':'As at '}${latest.date}</strong>${latest.live&&latest.basis?' · '+latest.basis:''}${growth}`;
     if(first&&latest!==first){
       const weeks=Math.round((new Date(latest.date)-new Date(first.date))/(7*24*3600*1000));
       const rate=weeks>0?((latest.products-first.products)/weeks).toFixed(1):0;
-      document.getElementById('ins-growth-rate').innerHTML=`Over <strong>${weeks} week${weeks!==1?'s':''}</strong>, the Ercol catalogue has grown by <strong>+${latest.products-first.products} products</strong> and <strong>+${latest.variants-first.variants} variants</strong> — an average of <strong>${rate} products/week</strong>. Keep running refresh_data.bat weekly to track this accurately.`;
+      document.getElementById('ins-growth-rate').innerHTML=`Over <strong>${weeks} week${weeks!==1?'s':''}</strong>, the Ercol catalogue has grown by <strong>+${latest.products-first.products} products</strong> and <strong>+${latest.variants-first.variants} variants</strong> — an average of <strong>${rate} products/week</strong>.`;
     }
   }
 
   // KPIs
   document.getElementById('cat-kpis').innerHTML=[
-    `<div class="kpi cg"><div class="kl">Total Snapshots Recorded</div><div class="kv">${snapshots.length}</div><div class="kc neut">Run bat weekly to build trend</div></div>`,
+    `<div class="kpi cg"><div class="kl">Data Points</div><div class="kv">${snapshots.length}</div><div class="kc neut">${snapshots.filter(s=>!s.live).length} saved snapshots + live feed</div></div>`,
     `<div class="kpi cd"><div class="kl">First Snapshot</div><div class="kv" style="font-size:20px">${first?.date||'—'}</div><div class="kc neut">${first?.products||0} products at start</div></div>`,
     `<div class="kpi cg"><div class="kl">Products Added Since Start</div><div class="kv">${first&&latest?latest.products-first.products:'—'}</div><div class="kc up">${first&&latest?latest.variants-first.variants+' new variants':''}</div></div>`,
   ].join('');
 
   // Product chart
-  if(snapshots.length>1){
-    const sl=snapshots.map(s=>s.date.slice(0,7));
+  if(snapshots.length>0){
+    const oldMsg=document.getElementById('productChartMsg'); if(oldMsg) oldMsg.remove();
+    const cv=document.getElementById('productChart'); if(cv) cv.style.display='';
+    const sl=snapshots.map(s=>s.date);
     mkChart('productChart',{type:'line',data:{labels:sl,datasets:[
       {label:'Products',data:snapshots.map(s=>s.products),borderColor:'#1a1a1a',backgroundColor:'rgba(26,26,26,0.06)',borderWidth:2.5,pointRadius:5,tension:0.3,fill:true,yAxisID:'yP'},
       {label:'Variants',data:snapshots.map(s=>s.variants),borderColor:'#6EE632',backgroundColor:'rgba(110,230,50,0.08)',borderWidth:1.5,pointRadius:3,tension:0.3,fill:true,yAxisID:'yV',borderDash:[4,2]},
@@ -1437,7 +1474,10 @@ function renderCatalogue(snapshots){
       scales:{yP:{position:'left',...AX()},yV:{position:'right',grid:{drawOnChartArea:false},border:{color:'rgba(0,0,0,0.12)'},ticks:{color:'#777'}},x:{...AX()}}}});
   } else {
     const pc = document.getElementById('productChart');
-    if(pc && pc.parentElement) pc.parentElement.innerHTML=`<div style="height:260px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;text-align:center;padding:20px">No product snapshots yet.<br><strong style="color:var(--text);display:block;margin-top:8px">Run refresh_data.bat to record the first snapshot.</strong></div>`;
+    if(pc && pc.parentElement && !document.getElementById('productChartMsg')){
+      pc.style.display='none';
+      pc.parentElement.insertAdjacentHTML('beforeend',`<div id="productChartMsg" style="height:260px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;text-align:center;padding:20px">Waiting for the live feed…</div>`);
+    }
   }
 
   // Snapshot table
@@ -1565,7 +1605,7 @@ async function init(){
   const cachedLoc = localStorage.getItem(LS_LOC);
   if(cachedLoc && cachedLoc !== 'europe-west2') localStorage.removeItem(LS_LOC);
 
-  // Always load product snapshots — doesn't need BQ
+  // Show saved snapshots straight away; the live feed count is added once signed in
   const snapshots=await loadSnapshots();
   renderCatalogue(snapshots);
 
@@ -1579,6 +1619,15 @@ async function init(){
   try{
     setLoading('Authenticating…','Getting access token');
     const token=await getToken(key);
+
+    setLoading('Querying BigQuery…','Live product feed');
+    try{
+      const live=await loadLiveFeed(token);
+      renderCatalogue(withLiveSnapshot(snapshots,live));
+    } catch(e){
+      console.warn('Live feed query failed:',e.message);
+      document.getElementById('prod-sub').innerHTML=`<strong>Live feed unavailable</strong> — showing saved snapshots (${e.message})`;
+    }
 
     setLoading('Querying BigQuery…','Monthly overview data (1/5)');
     const monthly=await bq(SQL.monthly,token);
